@@ -171,7 +171,9 @@ def directory_to_usdz(
     default_layer_str = default_layer or ".usd"
     paths.sort(key=lambda x: default_layer_str in x, reverse=True)
 
-    with Usd.ZipFileWriter.CreateNew(usdz_path) as usdz:
+    # OpenUSD moved the ZIP writer from Usd to Sdf.
+    writer = Sdf.ZipFileWriter if hasattr(Sdf, "ZipFileWriter") else Usd.ZipFileWriter
+    with writer.CreateNew(usdz_path) as usdz:
         for file_path in paths:
             usdz.AddFile(file_path, os.path.relpath(file_path, directory))
 

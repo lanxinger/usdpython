@@ -98,6 +98,16 @@ The new `usd_tool.py` provides these commands:
 | `assetlib` | Create asset libraries | `./usd_tool.py assetlib asset1.usdz asset2.usdz -o library.usdz` |
 | `audio` | Import audio | `./usd_tool.py audio model.usdz sound.mp3 -o output.usdz` |
 
+The pipeline accepts USD layers and existing USDZ archives as well as converter
+inputs. It packages layer dependencies and checks the archive and root scene
+before replacing the requested USDZ. The destination must differ from the
+source. Add `--validate` to require a successful ARKit check before publication.
+Failed operations leave any previous output in place.
+
+When OpenUSD lacks the Python compliance checker, ARKit validation
+uses `usdchecker --arkit` from the system path. Install that tool to use
+`--validate` on these versions.
+
 ### Command Comparison
 
 | Old Command | New Unified Command |

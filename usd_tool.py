@@ -8,6 +8,9 @@ import argparse
 import sys
 import os
 import subprocess
+import shutil
+import tempfile
+import zipfile
 from pathlib import Path
 import importlib.util
 
@@ -169,87 +172,89 @@ class USDTool:
             print(f"\nSuccessfully converted all {len(files)} files")
             return 0
     
-    def pipeline(self, args):
-        """Run a full pipeline: convert -> condition -> validate."""
-        steps = []
-        
-        # Step 1: Convert if input is not already USD/USDZ
-        input_path = Path(args.input)
-        if input_path.suffix.lower() not in {'.usd', '.usda', '.usdc', '.usdz'}:
-            print(f"Step 1: Converting {input_path.name} to USDZ...")
-            temp_usdz = input_path.with_suffix('.usdz')
-            cmd = [sys.executable, str(self.usdzconvert_dir / 'usdzconvert')]
-            
-            # Auto-add -useObjMtl for OBJ files in pipeline
-            if input_path.suffix.lower() == '.obj':
-                cmd.append('-useObjMtl')
-            
-            cmd.extend([str(input_path), str(temp_usdz)])
-            if args.ios12:
-                cmd.append('-iOS12')
-            result = subprocess.call(cmd)
-            if result != 0:
-                print("Conversion failed")
-                return 1
-            working_file = temp_usdz
+    @staticmethod
+    def _check_package(package):
+        """Check the container and composed root before publishing any output."""
+        from pxr import Sdf, Usd, UsdUtils
+
+        with zipfile.ZipFile(package) as archive:
+            members = archive.infolist()
+            if not members or Path(members[0].filename).suffix.lower() not in {'.usd', '.usda', '.usdc'}:
+                raise ValueError("The first USDZ member must be a USD layer")
+            if any(member.compress_type != zipfile.ZIP_STORED for member in members):
+                raise ValueError("USDZ members must be stored uncompressed")
+            bad_member = archive.testzip()
+            if bad_member:
+                raise ValueError(f"Corrupt USDZ member: {bad_member}")
+
+        zip_api = Sdf.ZipFile if hasattr(Sdf, "ZipFile") else Usd.ZipFile
+        archive = zip_api.Open(str(package))
+        if not archive or any(archive.GetFileInfo(name).dataOffset % 64
+                              for name in archive.GetFileNames()):
+            raise ValueError("Invalid USDZ or misaligned package members")
+        if not Usd.Stage.Open(str(package)):
+            raise ValueError("Could not open the USDZ root layer")
+        _, _, missing = UsdUtils.ComputeAllDependencies(str(package))
+        if missing:
+            raise ValueError(f"Unresolved USDZ dependencies: {missing}")
+
+    def _stage_package(self, source, package, ios12):
+        """Write only inside this invocation's private staging directory."""
+        extension = source.suffix.lower()
+        if extension == '.usdz':
+            shutil.copyfile(source, package)
+        elif extension in {'.usd', '.usda', '.usdc'}:
+            from pxr import Sdf, UsdUtils
+
+            create_package = (UsdUtils.CreateNewARKitUsdzPackage if ios12
+                              else UsdUtils.CreateNewUsdzPackage)
+            if not create_package(Sdf.AssetPath(str(source)), str(package)):
+                raise ValueError("USD packaging failed")
         else:
-            working_file = input_path
-            print(f"Input is already USD/USDZ, skipping conversion")
-        
-        # Step 2: Condition
-        if args.condition:
-            print(f"Step 2: Conditioning {working_file.name}...")
-            conditioned = working_file.parent / f"conditioned_{working_file.name}"
-            conditioner = load_module('usd_conditioner',
-                                     self.support_scripts_dir / 'usd_conditioner.py')
-            if conditioner:
-                sys.argv = ['usd_conditioner.py', str(working_file), '-o', str(conditioned)]
-                if args.doublesided:
-                    sys.argv.extend(['-d', args.doublesided])
-                if args.subdivision:
-                    sys.argv.extend(['-s', args.subdivision])
-                result = conditioner.main()
-                if result is not None and result != 0:
-                    print("Conditioning failed")
-                    return 1
-                working_file = conditioned
-            else:
-                print("Error: Could not load conditioner")
-                return 1
-        
-        # Step 3: Validate
-        if args.validate:
-            print(f"Step 3: Validating {working_file.name}...")
-            # Always use wrapper for better error handling and AVIF support
-            wrapper = self.base_dir / 'usdARKitChecker_wrapper.py'
-            if wrapper.exists():
-                cmd = [sys.executable, str(wrapper), str(working_file)]
-            else:
-                cmd = [sys.executable, str(self.usdzconvert_dir / 'usdARKitChecker'),
-                       str(working_file)]
-            try:
-                result = subprocess.call(cmd, stderr=subprocess.PIPE)
-                if result != 0:
-                    print("Validation found issues (this is normal for complex models)")
-            except Exception as e:
-                print(f"Note: Validation encountered errors (this may be due to shader resource issues): {e}")
-                # Continue anyway as the file has been created successfully
-        
-        # Final output
-        output_path = Path(args.output)
-        if working_file != output_path:
-            import shutil
-            shutil.copy2(working_file, output_path)
-            print(f"\nPipeline complete: {output_path}")
-            
-            # Clean up temp files
-            if working_file != input_path and working_file.exists():
-                working_file.unlink()
-            temp_usdz = input_path.with_suffix('.usdz')
-            if temp_usdz != input_path and temp_usdz.exists() and temp_usdz != output_path:
-                temp_usdz.unlink()
-        
-        return 0
+            cmd = [sys.executable, str(self.usdzconvert_dir / 'usdzconvert')]
+            if extension == '.obj':
+                cmd.append('-useObjMtl')
+            cmd.extend([str(source), str(package)])
+            if ios12:
+                cmd.append('-iOS12')
+            subprocess.run(cmd, check=True)
+
+    def pipeline(self, args):
+        """Build and verify a USDZ, then atomically replace the requested destination."""
+        try:
+            source = Path(args.input).resolve(strict=True)
+            output = Path(args.output).absolute()
+            if output.suffix.lower() != '.usdz':
+                raise ValueError("The output must be a .usdz file")
+            if output.exists() and output.samefile(source):
+                raise ValueError("Choose an output different from the source file")
+
+            with tempfile.TemporaryDirectory(dir=output.parent) as scratch:
+                package = Path(scratch) / 'converted.usdz'
+                self._stage_package(source, package, args.ios12)
+                self._check_package(package)
+
+                if args.condition:
+                    conditioned = Path(scratch) / 'conditioned.usdz'
+                    cmd = [sys.executable, str(self.support_scripts_dir / 'usd_conditioner.py'),
+                           str(package), '-o', str(conditioned)]
+                    if args.doublesided:
+                        cmd.extend(['-d', args.doublesided])
+                    if args.subdivision:
+                        cmd.extend(['-s', args.subdivision])
+                    subprocess.run(cmd, check=True)
+                    package = conditioned
+                    self._check_package(package)
+
+                if args.validate and self.validate(argparse.Namespace(remaining=[str(package)])):
+                    raise ValueError("ARKit validation failed")
+
+                os.replace(package, output)
+            print(f"Pipeline complete: {output}")
+            return 0
+        except Exception as error:
+            print(f"Pipeline failed: {error}", file=sys.stderr)
+            return 1
 
 
 def main():
