@@ -1,6 +1,7 @@
 #!/usr/bin/python
 
 import subprocess, sys, os, argparse
+import shutil
 from pxr import *
 from validateMesh import validateMesh
 from validateMaterial import validateMaterial
@@ -17,6 +18,26 @@ def validateFile(file, verbose, errorData):
     return success
 
 def runValidators(filename, verboseOutput, errorData):
+    # Recent OpenUSD releases removed the Python ComplianceChecker.
+    if not hasattr(UsdUtils, "ComplianceChecker"):
+        tool = shutil.which("usdchecker")
+        if not tool:
+            print("ARKit validation requires usdchecker on PATH with this version of OpenUSD.",
+                  file=sys.stderr)
+            errorData.append({"code": "MISSING_USDCHECKER"})
+            return
+        command = [tool, "--arkit"]
+        if verboseOutput:
+            command.append("--verbose")
+        result = subprocess.run([*command, os.path.abspath(filename)])
+        if result.returncode:
+            errorData.append({"code": "PXR_ARKitValidation"})
+        if not validateFile(filename, verboseOutput, errorData) and not errorData:
+            errorData.append({"code": "MODEL_VALIDATION"})
+        status = "Fail" if errorData else "Pass"
+        print(f"usdARKitChecker: [{status}] {filename}")
+        return
+
     checker = UsdUtils.ComplianceChecker(arkit=True,
             skipARKitRootLayerCheck=False, rootPackageOnly=False,
             skipVariants=False, verbose=verboseOutput)
